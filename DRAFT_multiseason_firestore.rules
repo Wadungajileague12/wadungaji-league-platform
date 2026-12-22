@@ -1,0 +1,1087 @@
+// =============================================================================
+// STAGED DRAFT ONLY — DO NOT DEPLOY WITHOUT EXPLICIT REVIEW & APPROVAL
+// File: DRAFT_multiseason_firestore.rules
+// Base: DRAFT_firestore.rules (preserved unmodified)
+// Production: firestore.rules (preserved unmodified)
+//
+// Multi-Season & Active League Management Rules Additions:
+//   1. Shared global `teams` registry linked to seasons via league-scoped `participations`.
+//   2. Dedicated `manage_leagues` permission (disabled by default; Super Admin grants explicitly).
+//      - Assistants with `manage_leagues` may ONLY create/edit `draft` leagues.
+//      - Only Super Admin may activate, archive, restore/unarchive, or delete non-active leagues.
+//   3. League-scoped `news` with optional `isGlobalAnnouncement` flag for active-season announcements.
+//   4. Archived seasons (`status == 'archived'`) are strictly read-only for Assistant Admins.
+//      - Note: Super Admin retains write/delete capability at the rules layer for unarchiving and
+//        approved permanent deletion of non-active leagues; the explicit unarchive-before-edit
+//        guard for Super Admin edits will be enforced in the Server API (Phase MS-2) and Admin UI
+//        (Phase MS-4).
+//   5. Zero-downtime legacy compatibility: missing `leagueId` resolves to 'league-2026-27'.
+//   6. Public `leagues` documents forbid raw email addresses in `createdBy`.
+// =============================================================================
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net: Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connection check document (publicly readable)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+    }
+
+    // Common Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidLeagueSlug(slug) {
+      return slug is string && slug.size() >= 1 && slug.size() <= 64 && slug.matches('^[a-z0-9\\-]+$');
+    }
+    function isValidEmailKey(email) {
+      return email is string && email.size() >= 3 && email.size() <= 120 && email.matches('^[^/\\s]+@[^/\\s]+\\.[^/\\s]+$');
+    }
+    function isSafeImageUrl(url) {
+      return url == null || url == '' || (
+        url is string &&
+        url.size() <= 500 &&
+        url.matches('^(/[^/\\\\].*|https?://.*)$')
+      );
+    }
+    function isSafePublicDisplayName(name) {
+      return name is string && !name.matches('.*@.*');
+    }
+    function isValidPermissionList(perms) {
+      return perms is list &&
+        perms.size() <= 6 &&
+        perms.hasOnly([
+          'manage_competitions',
+          'manage_teams',
+          'manage_matches',
+          'enter_results',
+          'publish_news',
+          'manage_leagues'
+        ]);
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string;
+    }
+    function userEmailLower() {
+      return request.auth.token.email.lower();
+    }
+    function isOfficialSuperAdmin() {
+      return isSignedIn() && userEmailLower() == 'mkavuson45@gmail.com';
+    }
+    function isSuperAdmin() {
+      return isOfficialSuperAdmin();
+    }
+    function hasAccessDoc() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/adminAccess/$(userEmailLower()));
+    }
+    function accessDocData() {
+      return get(/databases/$(database)/documents/adminAccess/$(userEmailLower())).data;
+    }
+    function isActiveAssistant() {
+      return hasAccessDoc() &&
+        accessDocData().isActive == true &&
+        accessDocData().role == 'admin_assistant' &&
+        isValidPermissionList(accessDocData().permissions);
+    }
+    function hasPermission(perm) {
+      return isSuperAdmin() || (
+        isActiveAssistant() &&
+        perm in accessDocData().permissions
+      );
+    }
+    function isVerifiedParticipant() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/participantAccess/$(userEmailLower())) &&
+        get(/databases/$(database)/documents/participantAccess/$(userEmailLower())).data.isActive == true;
+    }
+    function isCommunityPublic() {
+      return !exists(/databases/$(database)/documents/settings/global) ||
+        !('communityPrivacy' in get(/databases/$(database)/documents/settings/global).data) ||
+        get(/databases/$(database)/documents/settings/global).data.communityPrivacy != 'participants_only';
+    }
+    function canAccessCommunity() {
+      return isSuperAdmin() ||
+        isActiveAssistant() ||
+        isVerifiedParticipant() ||
+        isCommunityPublic();
+    }
+    function canWriteCommunity() {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        isActiveAssistant() ||
+        isVerifiedParticipant() ||
+        isCommunityPublic()
+      );
+    }
+
+    // Multi-Season & Archived-League Lock Helpers
+    function leaguePath(leagueId) {
+      return /databases/$(database)/documents/leagues/$(leagueId);
+    }
+    function docLeagueId(data) {
+      return ('leagueId' in data && data.leagueId is string && isValidId(data.leagueId))
+        ? data.leagueId
+        : 'league-2026-27';
+    }
+    function isLeagueArchivedById(leagueId) {
+      return leagueId is string &&
+        isValidId(leagueId) &&
+        exists(leaguePath(leagueId)) &&
+        get(leaguePath(leagueId)).data.status == 'archived';
+    }
+    function isDocLeagueArchived(data) {
+      return isLeagueArchivedById(docLeagueId(data));
+    }
+    function isLeagueNonDraft(leagueId) {
+      return leagueId == 'league-2026-27'
+        ? (!exists(leaguePath('league-2026-27')) || get(leaguePath('league-2026-27')).data.status != 'draft')
+        : (isValidId(leagueId) && exists(leaguePath(leagueId)) && get(leaguePath(leagueId)).data.status != 'draft');
+    }
+    function isDocLeagueNonDraft(data) {
+      return isLeagueNonDraft(docLeagueId(data));
+    }
+    function isCompetitionLeagueMatchedAndActive(compId, expectedLeagueId) {
+      let cp = /databases/$(database)/documents/competitions/$(compId);
+      return exists(cp) &&
+        docLeagueId(get(cp).data) == expectedLeagueId &&
+        !isLeagueArchivedById(expectedLeagueId);
+    }
+    function isNewsWriteAllowedForAssistant(data) {
+      return !isDocLeagueArchived(data);
+    }
+    function isNewsPubliclyReadable(data) {
+      return (
+        'isGlobalAnnouncement' in data &&
+        data.isGlobalAnnouncement == true &&
+        (!('leagueId' in data) || data.leagueId == null) &&
+        (!('competitionId' in data) || data.competitionId == null)
+      ) || isDocLeagueNonDraft(data);
+    }
+
+    function isScheduleStatus(s) {
+      return s == 'scheduled' || s == 'postponed' || s == 'cancelled';
+    }
+    function isResultStatus(s) {
+      return s == 'live' || s == 'completed';
+    }
+    function postPath(postId) {
+      return /databases/$(database)/documents/communityPosts/$(postId);
+    }
+    function replyPath(replyId) {
+      return /databases/$(database)/documents/communityReplies/$(replyId);
+    }
+    function reportPath(reportId) {
+      return /databases/$(database)/documents/communityReports/$(reportId);
+    }
+    function isVisiblePost(postId) {
+      return exists(postPath(postId)) && get(postPath(postId)).data.isHidden == false;
+    }
+    function getAccessData(email) {
+      let ap = /databases/$(database)/documents/adminAccess/$(email);
+      return exists(ap) ? get(ap).data : null;
+    }
+    function isActiveAssistantData(access) {
+      return access != null &&
+        access.isActive == true &&
+        access.role == 'admin_assistant' &&
+        isValidPermissionList(access.permissions);
+    }
+    function isVerifiedParticipantEmail(email) {
+      let pp = /databases/$(database)/documents/participantAccess/$(email);
+      return exists(pp) && get(pp).data.isActive == true;
+    }
+    function isActiveAssistantLight(email) {
+      let ap = /databases/$(database)/documents/adminAccess/$(email);
+      return exists(ap) &&
+        get(ap).data.isActive == true &&
+        get(ap).data.role == 'admin_assistant';
+    }
+    function canWriteCommunityForEmail(email) {
+      return isCommunityPublic() ||
+        isVerifiedParticipantEmail(email) ||
+        isActiveAssistantLight(email);
+    }
+    function canAssistantCreateMatch(email, req) {
+      let access = getAccessData(email);
+      let active = isActiveAssistantData(access);
+      let canSched = active && 'manage_matches' in access.permissions;
+      let canRes = active && 'enter_results' in access.permissions;
+      return canSched &&
+        isCompetitionLeagueMatchedAndActive(req.competitionId, docLeagueId(req)) && (
+          canRes ||
+          (
+            isScheduleStatus(req.status) &&
+            (!('homeScore' in req) || req.homeScore == null) &&
+            (!('awayScore' in req) || req.awayScore == null) &&
+            (!('penaltiesHome' in req) || req.penaltiesHome == null) &&
+            (!('penaltiesAway' in req) || req.penaltiesAway == null) &&
+            (!('goals' in req) || req.goals.size() == 0)
+          )
+        );
+    }
+    function canCreateMatchSignedIn(matchId) {
+      let req = incoming();
+      let email = userEmailLower();
+      let isSuper = email == 'mkavuson45@gmail.com';
+      return isValidId(matchId) && isValidMatch(req) && req.id == matchId && (
+        isSuper || canAssistantCreateMatch(email, req)
+      );
+    }
+    function canAssistantUpdateMatch(email, req, res) {
+      let access = getAccessData(email);
+      let active = isActiveAssistantData(access);
+      let canSched = active && 'manage_matches' in access.permissions;
+      let canRes = active && 'enter_results' in access.permissions;
+      let changed = req.diff(res).affectedKeys();
+      let completedHasScores = req.status != 'completed' || (
+        'homeScore' in req && req.homeScore != null &&
+        'awayScore' in req && req.awayScore != null
+      );
+      return (canSched || canRes) &&
+        docLeagueId(req) == docLeagueId(res) &&
+        !isDocLeagueArchived(res) &&
+        req.competitionId == res.competitionId &&
+        req.homeTeamId == res.homeTeamId &&
+        req.awayTeamId == res.awayTeamId &&
+        (!('createdAt' in res) || req.createdAt == res.createdAt) && (
+          (canSched && canRes && completedHasScores && changed.hasOnly([
+            'stage',
+            'groupName',
+            'countsTowardStandings',
+            'kickoffAt',
+            'venue',
+            'status',
+            'homeScore',
+            'awayScore',
+            'penaltiesHome',
+            'penaltiesAway',
+            'goals',
+            'notes',
+            'updatedAt'
+          ])) ||
+          (canSched && !canRes &&
+            res.status != 'completed' &&
+            (req.status == res.status || isScheduleStatus(req.status)) &&
+            changed.hasOnly([
+              'stage',
+              'groupName',
+              'countsTowardStandings',
+              'kickoffAt',
+              'venue',
+              'status',
+              'notes',
+              'updatedAt'
+            ])) ||
+          (canRes && !canSched &&
+            (req.status == res.status || isResultStatus(req.status)) &&
+            completedHasScores &&
+            changed.hasOnly([
+              'status',
+              'homeScore',
+              'awayScore',
+              'penaltiesHome',
+              'penaltiesAway',
+              'goals',
+              'notes',
+              'updatedAt'
+            ]))
+        );
+    }
+    function canUpdateMatchSignedIn(matchId) {
+      let req = incoming();
+      let res = existing();
+      let email = userEmailLower();
+      let isSuper = email == 'mkavuson45@gmail.com';
+      return isValidId(matchId) && isValidMatch(req) && req.id == res.id && (
+        isSuper || canAssistantUpdateMatch(email, req, res)
+      );
+    }
+    function isNewReplyBatch(postId, replyId, uid) {
+      let rp = replyPath(replyId);
+      return !exists(rp) &&
+        existsAfter(rp) &&
+        getAfter(rp).data.postId == postId &&
+        getAfter(rp).data.authorUid == uid;
+    }
+    function isDeletedReplyBatch(postId, replyId, uid) {
+      let rp = replyPath(replyId);
+      return exists(rp) &&
+        !existsAfter(rp) &&
+        get(rp).data.postId == postId &&
+        get(rp).data.authorUid == uid;
+    }
+    function isNewReportBatch(postId, reportId, uid) {
+      let rp = reportPath(reportId);
+      return !exists(rp) &&
+        existsAfter(rp) &&
+        getAfter(rp).data.postId == postId &&
+        getAfter(rp).data.targetType == 'post' &&
+        getAfter(rp).data.targetId == postId &&
+        getAfter(rp).data.reporterUid == uid;
+    }
+    function canMemberUpdatePost(postId, email, req, res) {
+      let uid = request.auth.uid;
+      let changed = req.diff(res).affectedKeys();
+      return res.isHidden == false &&
+        canWriteCommunityForEmail(email) && (
+          (
+            res.authorUid == uid &&
+            changed.hasOnly(['body', 'category', 'competitionId', 'matchId', 'updatedAt']) &&
+            req.updatedAt == request.time
+          ) ||
+          (
+            changed.hasOnly(['replyCount', 'lastReplyId', 'updatedAt']) &&
+            'lastReplyId' in req &&
+            isValidId(req.lastReplyId) &&
+            req.updatedAt == request.time && (
+              (
+                req.replyCount == res.replyCount + 1 &&
+                req.replyCount <= 10000 &&
+                isNewReplyBatch(postId, req.lastReplyId, uid)
+              ) ||
+              (
+                res.replyCount > 0 &&
+                req.replyCount == res.replyCount - 1 &&
+                isDeletedReplyBatch(postId, req.lastReplyId, uid)
+              )
+            )
+          ) ||
+          (
+            changed.hasOnly(['reportCount', 'lastReportId', 'updatedAt']) &&
+            'lastReportId' in req &&
+            isValidId(req.lastReportId) &&
+            req.reportCount == res.reportCount + 1 &&
+            req.reportCount <= 10000 &&
+            req.updatedAt == request.time &&
+            isNewReportBatch(postId, req.lastReportId, uid)
+          )
+        );
+    }
+    function canCreatePostSignedIn(postId) {
+      let req = incoming();
+      let email = userEmailLower();
+      let isSuper = email == 'mkavuson45@gmail.com';
+      return isValidId(postId) &&
+        req.id == postId && (
+          isSuper || (
+            req.authorUid == request.auth.uid &&
+            req.isHidden == false &&
+            req.reportCount == 0 &&
+            req.replyCount == 0 &&
+            !('lastReplyId' in req) &&
+            !('lastReportId' in req) &&
+            req.createdAt == request.time &&
+            req.updatedAt == request.time &&
+            canWriteCommunityForEmail(email)
+          )
+        ) &&
+        isValidCommunityPost(req);
+    }
+    function canUpdatePostSignedIn(postId) {
+      let req = incoming();
+      let res = existing();
+      let email = userEmailLower();
+      let isSuper = email == 'mkavuson45@gmail.com';
+      return isValidId(postId) &&
+        req.id == res.id &&
+        req.authorUid == res.authorUid &&
+        req.createdAt == res.createdAt && (
+          isSuper || canMemberUpdatePost(postId, email, req, res)
+        ) &&
+        isValidCommunityPost(req);
+    }
+    function canCreateReplySignedIn(replyId) {
+      let req = incoming();
+      let email = userEmailLower();
+      let isSuper = email == 'mkavuson45@gmail.com';
+      return isValidId(replyId) &&
+        req.id == replyId && (
+          isSuper || (
+            req.authorUid == request.auth.uid &&
+            req.isHidden == false &&
+            req.createdAt == request.time &&
+            canWriteCommunityForEmail(email) &&
+            isVisiblePost(req.postId) &&
+            getAfter(postPath(req.postId)).data.replyCount == get(postPath(req.postId)).data.replyCount + 1 &&
+            getAfter(postPath(req.postId)).data.lastReplyId == replyId
+          )
+        ) &&
+        isValidCommunityReply(req);
+    }
+
+    // Entity Validators
+    function isValidSettings(data) {
+      return data.keys().hasAll(['leagueName', 'tagline', 'contactEmail', 'rulesSummary']) &&
+        data.keys().hasOnly([
+          'leagueName',
+          'tagline',
+          'contactEmail',
+          'contactHandle',
+          'rulesSummary',
+          'logoUrl',
+          'communityPrivacy',
+          'activeLeagueId'
+        ]) &&
+        data.leagueName is string && data.leagueName.size() >= 2 && data.leagueName.size() <= 80 &&
+        data.tagline is string && data.tagline.size() <= 160 &&
+        data.contactEmail is string && data.contactEmail.size() <= 120 &&
+        !data.contactEmail.lower().matches('.*mkavuson45@gmail\\.com.*') &&
+        data.rulesSummary is string && data.rulesSummary.size() <= 600 &&
+        (!('contactHandle' in data) || (data.contactHandle is string && data.contactHandle.size() <= 60)) &&
+        (!('logoUrl' in data) || isSafeImageUrl(data.logoUrl)) &&
+        (!('communityPrivacy' in data) || data.communityPrivacy == 'public' || data.communityPrivacy == 'participants_only') &&
+        (!('activeLeagueId' in data) || data.activeLeagueId == null || (
+          isValidId(data.activeLeagueId) &&
+          existsAfter(leaguePath(data.activeLeagueId)) &&
+          getAfter(leaguePath(data.activeLeagueId)).data.status == 'active'
+        ));
+    }
+
+    function isValidLeague(data) {
+      return data.keys().hasAll(['id', 'slug', 'name', 'seasonLabel', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id',
+          'slug',
+          'name',
+          'seasonLabel',
+          'description',
+          'logoUrl',
+          'status',
+          'startDate',
+          'endDate',
+          'isDefaultLegacy',
+          'createdBy',
+          'createdAt',
+          'updatedAt',
+          'archivedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidLeagueSlug(data.slug) &&
+        data.name is string && data.name.size() >= 3 && data.name.size() <= 80 &&
+        data.seasonLabel is string && data.seasonLabel.size() >= 2 && data.seasonLabel.size() <= 32 &&
+        (data.status == 'draft' || data.status == 'active' || data.status == 'archived') &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        (!('logoUrl' in data) || isSafeImageUrl(data.logoUrl)) &&
+        (!('startDate' in data) || data.startDate == null || (data.startDate is string && data.startDate.size() <= 64)) &&
+        (!('endDate' in data) || data.endDate == null || (data.endDate is string && data.endDate.size() <= 64)) &&
+        (!('isDefaultLegacy' in data) || data.isDefaultLegacy is bool) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 80 && isSafePublicDisplayName(data.createdBy))) &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        (!('archivedAt' in data) || data.archivedAt == null || (data.archivedAt is string && data.archivedAt.size() <= 64));
+    }
+
+    function isValidCompetitionSettings(s) {
+      return s is map &&
+        s.keys().hasOnly([
+          'pointsWin',
+          'pointsDraw',
+          'pointsLoss',
+          'promotionSpots',
+          'relegationSpots',
+          'groups',
+          'knockoutRounds',
+          'enableTopScorers'
+        ]) &&
+        (!('pointsWin' in s) || (s.pointsWin is int && s.pointsWin >= 0 && s.pointsWin <= 10)) &&
+        (!('pointsDraw' in s) || (s.pointsDraw is int && s.pointsDraw >= 0 && s.pointsDraw <= 10)) &&
+        (!('pointsLoss' in s) || (s.pointsLoss is int && s.pointsLoss >= 0 && s.pointsLoss <= 10)) &&
+        (!('promotionSpots' in s) || (s.promotionSpots is int && s.promotionSpots >= 0 && s.promotionSpots <= 32)) &&
+        (!('relegationSpots' in s) || (s.relegationSpots is int && s.relegationSpots >= 0 && s.relegationSpots <= 32)) &&
+        (!('groups' in s) || (s.groups is list && s.groups.size() <= 32 && (s.groups.size() == 0 || s.groups[0] is string))) &&
+        (!('knockoutRounds' in s) || (s.knockoutRounds is list && s.knockoutRounds.size() <= 16 && (s.knockoutRounds.size() == 0 || s.knockoutRounds[0] is string))) &&
+        (!('enableTopScorers' in s) || s.enableTopScorers is bool);
+    }
+
+    function isValidCompetition(data) {
+      return data.keys().hasAll(['id', 'slug', 'name', 'season', 'format']) &&
+        data.keys().hasOnly(['id', 'leagueId', 'slug', 'name', 'shortName', 'season', 'format', 'description', 'logoUrl', 'accentColor', 'isFeatured', 'isArchived', 'settings', 'createdAt']) &&
+        isValidId(data.id) &&
+        (!('leagueId' in data) || isValidId(data.leagueId)) &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 64 &&
+        data.name is string && data.name.size() >= 3 && data.name.size() <= 80 &&
+        data.season is string && data.season.size() >= 2 && data.season.size() <= 24 &&
+        (data.format == 'league' || data.format == 'group_knockout' || data.format == 'knockout') &&
+        (!('shortName' in data) || (data.shortName is string && data.shortName.size() <= 40)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        (!('logoUrl' in data) || isSafeImageUrl(data.logoUrl)) &&
+        (!('accentColor' in data) || data.accentColor == 'gold' || data.accentColor == 'blue' || data.accentColor == 'silver') &&
+        (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('isArchived' in data) || data.isArchived is bool) &&
+        (!('settings' in data) || isValidCompetitionSettings(data.settings)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    // Shared global club registry (NO leagueId field — linked per season via participations)
+    function isValidTeam(data) {
+      return data.keys().hasAll(['id', 'name', 'shortCode']) &&
+        data.keys().hasOnly(['id', 'competitionId', 'name', 'shortCode', 'managerName', 'logoUrl', 'groupName', 'primaryColor', 'createdAt']) &&
+        isValidId(data.id) &&
+        (!('competitionId' in data) || data.competitionId == null || isValidId(data.competitionId)) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.shortCode is string && data.shortCode.size() >= 1 && data.shortCode.size() <= 10 &&
+        (!('managerName' in data) || (data.managerName is string && data.managerName.size() <= 60)) &&
+        (!('logoUrl' in data) || isSafeImageUrl(data.logoUrl)) &&
+        (!('groupName' in data) || data.groupName == null || (data.groupName is string && data.groupName.size() <= 60)) &&
+        (!('primaryColor' in data) || (data.primaryColor is string && data.primaryColor.size() <= 20)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidParticipation(data) {
+      return data.keys().hasAll(['id', 'competitionId', 'teamId']) &&
+        data.keys().hasOnly(['id', 'leagueId', 'competitionId', 'teamId', 'groupName', 'createdAt']) &&
+        isValidId(data.id) &&
+        (!('leagueId' in data) || isValidId(data.leagueId)) &&
+        isValidId(data.competitionId) &&
+        isValidId(data.teamId) &&
+        (!('groupName' in data) || data.groupName == null || (data.groupName is string && data.groupName.size() <= 60)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidPlayer(data) {
+      return data.keys().hasAll(['id', 'teamId', 'competitionId', 'name', 'position']) &&
+        data.keys().hasOnly(['id', 'leagueId', 'teamId', 'competitionId', 'name', 'gamerTag', 'position', 'jerseyNumber', 'createdAt']) &&
+        isValidId(data.id) &&
+        (!('leagueId' in data) || isValidId(data.leagueId)) &&
+        isValidId(data.teamId) &&
+        isValidId(data.competitionId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        (data.position == 'GK' || data.position == 'DEF' || data.position == 'MID' || data.position == 'FWD') &&
+        (!('gamerTag' in data) || (data.gamerTag is string && data.gamerTag.size() <= 60)) &&
+        (!('jerseyNumber' in data) || data.jerseyNumber == null || (data.jerseyNumber is int && data.jerseyNumber >= 0 && data.jerseyNumber <= 99)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidMatch(data) {
+      return data.keys().hasAll(['id', 'competitionId', 'homeTeamId', 'awayTeamId', 'stage', 'status']) &&
+        data.keys().hasOnly(['id', 'leagueId', 'competitionId', 'homeTeamId', 'awayTeamId', 'stage', 'groupName', 'countsTowardStandings', 'kickoffAt', 'venue', 'status', 'homeScore', 'awayScore', 'penaltiesHome', 'penaltiesAway', 'goals', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        (!('leagueId' in data) || isValidId(data.leagueId)) &&
+        isValidId(data.competitionId) &&
+        isValidId(data.homeTeamId) &&
+        isValidId(data.awayTeamId) &&
+        data.homeTeamId != data.awayTeamId &&
+        data.stage is string && data.stage.size() >= 1 && data.stage.size() <= 80 &&
+        (data.status == 'scheduled' || data.status == 'live' || data.status == 'completed' || data.status == 'postponed' || data.status == 'cancelled') &&
+        (!('groupName' in data) || data.groupName == null || (data.groupName is string && data.groupName.size() <= 60)) &&
+        (!('countsTowardStandings' in data) || data.countsTowardStandings is bool) &&
+        (!('kickoffAt' in data) || (data.kickoffAt is string && data.kickoffAt.size() <= 64)) &&
+        (!('venue' in data) || (data.venue is string && data.venue.size() <= 100)) &&
+        (!('homeScore' in data) || data.homeScore == null || (data.homeScore is int && data.homeScore >= 0 && data.homeScore <= 99)) &&
+        (!('awayScore' in data) || data.awayScore == null || (data.awayScore is int && data.awayScore >= 0 && data.awayScore <= 99)) &&
+        (!('penaltiesHome' in data) || data.penaltiesHome == null || (data.penaltiesHome is int && data.penaltiesHome >= 0 && data.penaltiesHome <= 99)) &&
+        (!('penaltiesAway' in data) || data.penaltiesAway == null || (data.penaltiesAway is int && data.penaltiesAway >= 0 && data.penaltiesAway <= 99)) &&
+        (!('goals' in data) || (data.goals is list && data.goals.size() <= 100 && (data.goals.size() == 0 || data.goals[0] is map))) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidChampion(data) {
+      return data.keys().hasAll(['id', 'competitionId', 'competitionName', 'season', 'teamName']) &&
+        data.keys().hasOnly(['id', 'leagueId', 'competitionId', 'competitionName', 'season', 'teamId', 'teamName', 'managerName', 'runnerUpName', 'finalScore', 'notes', 'imageUrl', 'crownedAt']) &&
+        isValidId(data.id) &&
+        (!('leagueId' in data) || isValidId(data.leagueId)) &&
+        isValidId(data.competitionId) &&
+        data.competitionName is string && data.competitionName.size() <= 80 &&
+        data.season is string && data.season.size() <= 24 &&
+        data.teamName is string && data.teamName.size() <= 80 &&
+        (!('teamId' in data) || data.teamId == null || (data.teamId is string && data.teamId.size() <= 128)) &&
+        (!('managerName' in data) || (data.managerName is string && data.managerName.size() <= 60)) &&
+        (!('runnerUpName' in data) || (data.runnerUpName is string && data.runnerUpName.size() <= 80)) &&
+        (!('finalScore' in data) || (data.finalScore is string && data.finalScore.size() <= 30)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('imageUrl' in data) || isSafeImageUrl(data.imageUrl)) &&
+        (!('crownedAt' in data) || (data.crownedAt is string && data.crownedAt.size() <= 64));
+    }
+
+    function isValidNews(data) {
+      return data.keys().hasAll(['id', 'title', 'body', 'category']) &&
+        data.keys().hasOnly(['id', 'leagueId', 'isGlobalAnnouncement', 'title', 'summary', 'body', 'category', 'competitionId', 'coverImageUrl', 'isPinned', 'authorName', 'publishedAt']) &&
+        isValidId(data.id) &&
+        (!('leagueId' in data) || data.leagueId == null || isValidId(data.leagueId)) &&
+        (!('isGlobalAnnouncement' in data) || data.isGlobalAnnouncement is bool) &&
+        (
+          !('isGlobalAnnouncement' in data) ||
+          data.isGlobalAnnouncement != true ||
+          (
+            (!('leagueId' in data) || data.leagueId == null) &&
+            (!('competitionId' in data) || data.competitionId == null)
+          )
+        ) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 4000 &&
+        data.category is string && data.category.size() <= 60 &&
+        (!('summary' in data) || (data.summary is string && data.summary.size() <= 240)) &&
+        (!('competitionId' in data) || data.competitionId == null || (data.competitionId is string && data.competitionId.size() <= 128)) &&
+        (!('coverImageUrl' in data) || isSafeImageUrl(data.coverImageUrl)) &&
+        (!('isPinned' in data) || data.isPinned is bool) &&
+        (!('authorName' in data) || (data.authorName is string && data.authorName.size() <= 60 && isSafePublicDisplayName(data.authorName))) &&
+        (!('publishedAt' in data) || (data.publishedAt is string && data.publishedAt.size() <= 64));
+    }
+
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['id', 'email', 'displayName', 'role', 'permissions', 'isActive']) &&
+        data.keys().hasOnly(['id', 'email', 'displayName', 'role', 'permissions', 'isActive', 'passwordHash', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        (data.role == 'super_admin' || data.role == 'admin_assistant') &&
+        (data.role != 'super_admin' || data.email.lower() == 'mkavuson45@gmail.com') &&
+        isValidPermissionList(data.permissions) &&
+        data.isActive is bool &&
+        (!('passwordHash' in data) || (data.passwordHash is string && data.passwordHash.size() <= 256)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidAdminAccess(data) {
+      return data.keys().hasAll(['email', 'role', 'permissions', 'isActive']) &&
+        data.keys().hasOnly(['email', 'role', 'permissions', 'isActive', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        (data.role == 'super_admin' || data.role == 'admin_assistant') &&
+        (data.role != 'super_admin' || data.email.lower() == 'mkavuson45@gmail.com') &&
+        isValidPermissionList(data.permissions) &&
+        data.isActive is bool &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidParticipantAccess(data) {
+      return data.keys().hasAll(['email', 'isActive']) &&
+        data.keys().hasOnly(['email', 'isActive', 'teamId', 'competitionIds', 'updatedAt']) &&
+        isValidEmailKey(data.email) &&
+        data.isActive is bool &&
+        (!('teamId' in data) || data.teamId == null || isValidId(data.teamId)) &&
+        (!('competitionIds' in data) || (data.competitionIds is list && data.competitionIds.size() <= 20 && (data.competitionIds.size() == 0 || data.competitionIds[0] is string))) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorId', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actorId', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128 &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 120 &&
+        (data.actorRole == 'super_admin' || data.actorRole == 'admin_assistant') &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60 &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.summary is string && data.summary.size() <= 300 &&
+        data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidCommunityPost(data) {
+      return data.keys().hasAll(['id', 'authorUid', 'authorName', 'category', 'body', 'isHidden', 'reportCount', 'replyCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'authorUid', 'authorName', 'clubId', 'clubName', 'category', 'competitionId', 'matchId', 'body', 'isHidden', 'hiddenReason', 'reportCount', 'replyCount', 'lastReplyId', 'lastReportId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60 && isSafePublicDisplayName(data.authorName) &&
+        (!('clubId' in data) || data.clubId == null || isValidId(data.clubId)) &&
+        (!('clubName' in data) || data.clubName == null || (data.clubName is string && data.clubName.size() <= 80)) &&
+        (data.category == 'general' || data.category == 'premier_league' || data.category == 'champions_league' || data.category == 'cup' || data.category == 'match_talk') &&
+        (!('competitionId' in data) || data.competitionId == null || isValidId(data.competitionId)) &&
+        (!('matchId' in data) || data.matchId == null || isValidId(data.matchId)) &&
+        data.body is string && data.body.size() >= 2 && data.body.size() <= 1500 &&
+        data.isHidden is bool &&
+        (!('hiddenReason' in data) || data.hiddenReason == null || (data.hiddenReason is string && data.hiddenReason.size() <= 240)) &&
+        data.reportCount is int && data.reportCount >= 0 && data.reportCount <= 10000 &&
+        data.replyCount is int && data.replyCount >= 0 && data.replyCount <= 10000 &&
+        (!('lastReplyId' in data) || data.lastReplyId == null || isValidId(data.lastReplyId)) &&
+        (!('lastReportId' in data) || data.lastReportId == null || isValidId(data.lastReportId)) &&
+        (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (data.updatedAt is timestamp || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidCommunityReply(data) {
+      return data.keys().hasAll(['id', 'postId', 'authorUid', 'authorName', 'body', 'isHidden', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'postId', 'authorUid', 'authorName', 'clubId', 'clubName', 'body', 'isHidden', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.postId) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60 && isSafePublicDisplayName(data.authorName) &&
+        (!('clubId' in data) || data.clubId == null || isValidId(data.clubId)) &&
+        (!('clubName' in data) || data.clubName == null || (data.clubName is string && data.clubName.size() <= 80)) &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 1000 &&
+        data.isHidden is bool &&
+        (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidComplaint(data) {
+      return data.keys().hasAll(['id', 'authorUid', 'authorName', 'category', 'subject', 'description', 'status', 'adminResponse', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'authorUid', 'authorName', 'clubId', 'clubName', 'category', 'subject', 'description', 'competitionId', 'matchId', 'evidenceUrl', 'status', 'adminResponse', 'respondedBy', 'respondedAt', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60 && isSafePublicDisplayName(data.authorName) &&
+        (!('clubId' in data) || data.clubId == null || isValidId(data.clubId)) &&
+        (!('clubName' in data) || data.clubName == null || (data.clubName is string && data.clubName.size() <= 80)) &&
+        (data.category == 'match_complaint' || data.category == 'referee_admin' || data.category == 'fixture_schedule' || data.category == 'result_dispute' || data.category == 'technical' || data.category == 'suggestion') &&
+        data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 120 &&
+        data.description is string && data.description.size() >= 5 && data.description.size() <= 2000 &&
+        (!('competitionId' in data) || data.competitionId == null || isValidId(data.competitionId)) &&
+        (!('matchId' in data) || data.matchId == null || isValidId(data.matchId)) &&
+        (!('evidenceUrl' in data) || isSafeImageUrl(data.evidenceUrl)) &&
+        (data.status == 'open' || data.status == 'under_review' || data.status == 'resolved' || data.status == 'dismissed') &&
+        data.adminResponse is string && data.adminResponse.size() <= 1500 &&
+        (!('respondedBy' in data) || data.respondedBy == null || (data.respondedBy is string && data.respondedBy.size() <= 120 && isSafePublicDisplayName(data.respondedBy))) &&
+        (!('respondedAt' in data) || data.respondedAt == null || data.respondedAt is timestamp || (data.respondedAt is string && data.respondedAt.size() <= 64)) &&
+        (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (data.updatedAt is timestamp || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidCommunityReport(data) {
+      return data.keys().hasAll(['id', 'targetType', 'targetId', 'postId', 'reason', 'reporterUid', 'reporterName', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'targetType', 'targetId', 'postId', 'reason', 'reporterUid', 'reporterName', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        (data.targetType == 'post' || data.targetType == 'reply') &&
+        isValidId(data.targetId) &&
+        isValidId(data.postId) &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 300 &&
+        isValidId(data.reporterUid) &&
+        data.reporterName is string && data.reporterName.size() >= 2 && data.reporterName.size() <= 60 && isSafePublicDisplayName(data.reporterName) &&
+        (data.status == 'pending' || data.status == 'reviewed' || data.status == 'dismissed') &&
+        (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidModerationLog(data) {
+      return data.keys().hasAll(['id', 'action', 'targetType', 'targetId', 'reason', 'moderatorUid', 'moderatorEmail', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'action', 'targetType', 'targetId', 'reason', 'moderatorUid', 'moderatorEmail', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        (data.targetType == 'post' || data.targetType == 'reply' || data.targetType == 'complaint' || data.targetType == 'report' || data.targetType == 'privacy') &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.reason is string && data.reason.size() <= 300 &&
+        isValidId(data.moderatorUid) &&
+        data.moderatorEmail is string && data.moderatorEmail.size() <= 120 &&
+        (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    // Settings Collection (Publicly readable league metadata & activeLeagueId, Super Admin write only)
+    match /settings/{settingsId} {
+      allow get, list: if true;
+      allow create, update: if isSignedIn() && settingsId == 'global' && isValidSettings(incoming()) && isSuperAdmin();
+      allow delete: if false;
+    }
+
+    // Leagues Collection (Public read for active/archived only, manage_leagues draft-only create/update, Super Admin lifecycle/delete non-active non-legacy)
+    match /leagues/{leagueId} {
+      allow get: if isValidId(leagueId) && (existing().status in ['active', 'archived'] || isSuperAdmin() || hasPermission('manage_leagues'));
+      allow list: if resource.data.status in ['active', 'archived'] || isSuperAdmin() || hasPermission('manage_leagues');
+      allow create: if isSignedIn() && isValidId(leagueId) && isValidLeague(incoming()) && incoming().id == leagueId && (
+        isSuperAdmin() ||
+        (
+          hasPermission('manage_leagues') &&
+          incoming().status == 'draft' &&
+          (!('isDefaultLegacy' in incoming()) || incoming().isDefaultLegacy == false) &&
+          (!('archivedAt' in incoming()) || incoming().archivedAt == null)
+        )
+      );
+      allow update: if isSignedIn() && isValidId(leagueId) && isValidLeague(incoming()) && incoming().id == existing().id &&
+        (
+          ('isDefaultLegacy' in existing() && existing().isDefaultLegacy == true)
+            ? ('isDefaultLegacy' in incoming() && incoming().isDefaultLegacy == true)
+            : (!('isDefaultLegacy' in incoming()) || incoming().isDefaultLegacy == false)
+        ) && (
+          isSuperAdmin() ||
+          (
+            hasPermission('manage_leagues') &&
+            existing().status == 'draft' &&
+            incoming().status == 'draft' &&
+            incoming().createdAt == existing().createdAt &&
+            (!('archivedAt' in incoming()) || incoming().archivedAt == null)
+          )
+        );
+      allow delete: if isValidId(leagueId) &&
+        isSuperAdmin() &&
+        existing().status != 'active' &&
+        (!('isDefaultLegacy' in existing()) || existing().isDefaultLegacy != true) &&
+        leagueId != 'league-2026-27';
+    }
+
+    // Competitions Collection (Public read on non-draft leagues, manage_competitions write on non-archived leagues, Super Admin delete)
+    match /competitions/{competitionId} {
+      allow get: if isValidId(competitionId) && (isDocLeagueNonDraft(existing()) || isSuperAdmin() || hasPermission('manage_competitions'));
+      allow list: if ('leagueId' in resource.data && resource.data.leagueId is string && isLeagueNonDraft(resource.data.leagueId)) || isSuperAdmin() || hasPermission('manage_competitions');
+      allow create: if isSignedIn() && isValidId(competitionId) && isValidCompetition(incoming()) && incoming().id == competitionId && (
+        isSuperAdmin() ||
+        (hasPermission('manage_competitions') && !isDocLeagueArchived(incoming()))
+      );
+      allow update: if isSignedIn() && isValidId(competitionId) && isValidCompetition(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() ||
+        (
+          hasPermission('manage_competitions') &&
+          docLeagueId(incoming()) == docLeagueId(existing()) &&
+          !isDocLeagueArchived(existing()) &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        )
+      );
+      allow delete: if isValidId(competitionId) && isSuperAdmin();
+    }
+
+    // Teams Collection (Shared global club registry; manage_teams write; Super Admin only delete)
+    match /teams/{teamId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidId(teamId) && isValidTeam(incoming()) && incoming().id == teamId && hasPermission('manage_teams');
+      allow update: if isSignedIn() && isValidId(teamId) && isValidTeam(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() ||
+        (hasPermission('manage_teams') && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt))
+      );
+      allow delete: if isValidId(teamId) && isSuperAdmin();
+    }
+
+    // Competition Participation Collection (League-scoped club links; public read on non-draft; archived seasons read-only for assistants)
+    match /participations/{participationId} {
+      allow get: if isValidId(participationId) && (isDocLeagueNonDraft(existing()) || isSuperAdmin() || hasPermission('manage_teams'));
+      allow list: if ('leagueId' in resource.data && resource.data.leagueId is string && isLeagueNonDraft(resource.data.leagueId)) || isSuperAdmin() || hasPermission('manage_teams');
+      allow create: if isSignedIn() && isValidId(participationId) && isValidParticipation(incoming()) && incoming().id == participationId && (
+        isSuperAdmin() ||
+        (hasPermission('manage_teams') && isCompetitionLeagueMatchedAndActive(incoming().competitionId, docLeagueId(incoming())))
+      );
+      allow update: if isSignedIn() && isValidId(participationId) && isValidParticipation(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() ||
+        (
+          hasPermission('manage_teams') &&
+          docLeagueId(incoming()) == docLeagueId(existing()) &&
+          !isDocLeagueArchived(existing()) &&
+          incoming().competitionId == existing().competitionId &&
+          incoming().teamId == existing().teamId &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        )
+      );
+      allow delete: if isValidId(participationId) && (
+        isSuperAdmin() ||
+        (hasPermission('manage_teams') && !isDocLeagueArchived(existing()))
+      );
+    }
+
+    // Players Collection (League-scoped rosters; public read on non-draft; archived seasons read-only for assistants)
+    match /players/{playerId} {
+      allow get: if isValidId(playerId) && (isDocLeagueNonDraft(existing()) || isSuperAdmin() || hasPermission('manage_teams'));
+      allow list: if ('leagueId' in resource.data && resource.data.leagueId is string && isLeagueNonDraft(resource.data.leagueId)) || isSuperAdmin() || hasPermission('manage_teams');
+      allow create: if isSignedIn() && isValidId(playerId) && isValidPlayer(incoming()) && incoming().id == playerId && (
+        isSuperAdmin() ||
+        (hasPermission('manage_teams') && isCompetitionLeagueMatchedAndActive(incoming().competitionId, docLeagueId(incoming())))
+      );
+      allow update: if isSignedIn() && isValidId(playerId) && isValidPlayer(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() ||
+        (
+          hasPermission('manage_teams') &&
+          docLeagueId(incoming()) == docLeagueId(existing()) &&
+          !isDocLeagueArchived(existing()) &&
+          incoming().competitionId == existing().competitionId &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        )
+      );
+      allow delete: if isValidId(playerId) && (
+        isSuperAdmin() ||
+        (hasPermission('manage_teams') && !isDocLeagueArchived(existing()))
+      );
+    }
+
+    // Matches Collection (Public read on non-draft, separated assistant permissions, archived seasons read-only for assistants)
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId) && (isDocLeagueNonDraft(existing()) || isSuperAdmin() || hasPermission('manage_matches') || hasPermission('enter_results'));
+      allow list: if ('leagueId' in resource.data && resource.data.leagueId is string && isLeagueNonDraft(resource.data.leagueId)) || isSuperAdmin() || hasPermission('manage_matches') || hasPermission('enter_results');
+      allow create: if isSignedIn() && canCreateMatchSignedIn(matchId);
+      allow update: if isSignedIn() && canUpdateMatchSignedIn(matchId);
+      allow delete: if isValidId(matchId) && (
+        isSuperAdmin() ||
+        (hasPermission('manage_matches') && existing().status != 'completed' && !isDocLeagueArchived(existing()))
+      );
+    }
+
+    // Champions Collection (Public read on non-draft, Super Admin write/delete only)
+    match /champions/{championId} {
+      allow get: if isValidId(championId) && (isDocLeagueNonDraft(existing()) || isSuperAdmin());
+      allow list: if ('leagueId' in resource.data && resource.data.leagueId is string && isLeagueNonDraft(resource.data.leagueId)) || isSuperAdmin();
+      allow create: if isSignedIn() && isValidId(championId) && isValidChampion(incoming()) && incoming().id == championId && isSuperAdmin();
+      allow update: if isSignedIn() && isValidId(championId) && isValidChampion(incoming()) && incoming().id == existing().id && isSuperAdmin();
+      allow delete: if isValidId(championId) && isSuperAdmin();
+    }
+
+    // News Collection (League-scoped + optional Global Announcements; archived league news read-only for assistants)
+    match /news/{newsId} {
+      allow get: if isValidId(newsId) && (isNewsPubliclyReadable(existing()) || isSuperAdmin() || hasPermission('publish_news'));
+      allow list: if (
+        'isGlobalAnnouncement' in resource.data &&
+        resource.data.isGlobalAnnouncement == true &&
+        (!('leagueId' in resource.data) || resource.data.leagueId == null) &&
+        (!('competitionId' in resource.data) || resource.data.competitionId == null)
+      ) || (
+        'leagueId' in resource.data &&
+        resource.data.leagueId is string &&
+        isLeagueNonDraft(resource.data.leagueId)
+      ) || isSuperAdmin() || hasPermission('publish_news');
+      allow create: if isSignedIn() && isValidId(newsId) && isValidNews(incoming()) && incoming().id == newsId && (
+        isSuperAdmin() ||
+        (
+          hasPermission('publish_news') &&
+          (!('isGlobalAnnouncement' in incoming()) || incoming().isGlobalAnnouncement != true) &&
+          isNewsWriteAllowedForAssistant(incoming())
+        )
+      );
+      allow update: if isSignedIn() && isValidId(newsId) && isValidNews(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() ||
+        (
+          hasPermission('publish_news') &&
+          (!('isGlobalAnnouncement' in existing()) || existing().isGlobalAnnouncement != true) &&
+          (!('isGlobalAnnouncement' in incoming()) || incoming().isGlobalAnnouncement != true) &&
+          isNewsWriteAllowedForAssistant(existing()) &&
+          isNewsWriteAllowedForAssistant(incoming()) &&
+          docLeagueId(incoming()) == docLeagueId(existing()) &&
+          (!('publishedAt' in existing()) || incoming().publishedAt == existing().publishedAt)
+        )
+      );
+      allow delete: if isValidId(newsId) && (
+        isSuperAdmin() ||
+        (
+          hasPermission('publish_news') &&
+          (!('isGlobalAnnouncement' in existing()) || existing().isGlobalAnnouncement != true) &&
+          isNewsWriteAllowedForAssistant(existing())
+        )
+      );
+    }
+
+    // Community Discussion Posts (atomic counter binding via lastReplyId / lastReportId)
+    match /communityPosts/{postId} {
+      allow get: if isValidId(postId) && (isSuperAdmin() || (existing().isHidden == false && canAccessCommunity()));
+      allow list: if isSuperAdmin() || (resource.data.isHidden == false && canAccessCommunity());
+      allow create: if isSignedIn() && canCreatePostSignedIn(postId);
+      allow update: if isSignedIn() && canUpdatePostSignedIn(postId);
+      allow delete: if isValidId(postId) && (isSuperAdmin() || (isSignedIn() && existing().authorUid == request.auth.uid));
+    }
+
+    // Community Discussion Replies (blocked on hidden/inaccessible posts; atomic replyCount sync)
+    match /communityReplies/{replyId} {
+      allow get: if isValidId(replyId) && (isSuperAdmin() || (existing().isHidden == false && canAccessCommunity() && isVisiblePost(existing().postId)));
+      allow list: if isSuperAdmin() || (
+        resource.data.isHidden == false &&
+        resource.data.postId is string &&
+        isValidId(resource.data.postId) &&
+        canAccessCommunity() &&
+        isVisiblePost(resource.data.postId)
+      );
+      allow create: if isSignedIn() && canCreateReplySignedIn(replyId);
+      allow update: if isSignedIn() && isValidId(replyId) && isValidCommunityReply(incoming()) && incoming().id == existing().id && incoming().postId == existing().postId && incoming().authorUid == existing().authorUid && incoming().createdAt == existing().createdAt && (
+        isSuperAdmin() ||
+        (
+          canWriteCommunity() &&
+          existing().isHidden == false &&
+          isVisiblePost(existing().postId) &&
+          existing().authorUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['body'])
+        )
+      );
+      allow delete: if isValidId(replyId) && (
+        isSuperAdmin() ||
+        (
+          isSignedIn() &&
+          existing().authorUid == request.auth.uid &&
+          (
+            !existsAfter(postPath(existing().postId)) ||
+            (
+              getAfter(postPath(existing().postId)).data.replyCount == get(postPath(existing().postId)).data.replyCount - 1 &&
+              getAfter(postPath(existing().postId)).data.lastReplyId == replyId
+            )
+          )
+        )
+      );
+    }
+
+    // Participant Complaints & Feedback (Strict Author & Super Admin Isolation)
+    match /complaints/{complaintId} {
+      allow get: if isValidId(complaintId) && (isSuperAdmin() || (isSignedIn() && existing().authorUid == request.auth.uid));
+      allow list: if isSuperAdmin() || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(complaintId) && isValidComplaint(incoming()) && incoming().id == complaintId && (
+        isSuperAdmin() ||
+        (incoming().authorUid == request.auth.uid && incoming().status == 'open' && incoming().adminResponse == '' && incoming().createdAt == request.time && incoming().updatedAt == request.time)
+      );
+      allow update: if isSignedIn() && isValidId(complaintId) && isValidComplaint(incoming()) && incoming().id == existing().id && incoming().authorUid == existing().authorUid && incoming().createdAt == existing().createdAt && isSuperAdmin();
+      allow delete: if isValidId(complaintId) && isSuperAdmin();
+    }
+
+    // Community Abuse Reports (Super Admin reads/moderates; atomic reportCount sync for posts)
+    match /communityReports/{reportId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(reportId) && isValidCommunityReport(incoming()) && incoming().id == reportId && canWriteCommunity() && incoming().reporterUid == request.auth.uid && incoming().status == 'pending' && incoming().createdAt == request.time && isVisiblePost(incoming().postId) && (
+        (
+          incoming().targetType == 'post' &&
+          incoming().targetId == incoming().postId &&
+          getAfter(postPath(incoming().postId)).data.reportCount == get(postPath(incoming().postId)).data.reportCount + 1 &&
+          getAfter(postPath(incoming().postId)).data.lastReportId == reportId
+        ) ||
+        (
+          incoming().targetType == 'reply' &&
+          exists(replyPath(incoming().targetId)) &&
+          get(replyPath(incoming().targetId)).data.postId == incoming().postId &&
+          get(replyPath(incoming().targetId)).data.isHidden == false
+        )
+      );
+      allow update: if isSignedIn() && isValidId(reportId) && isValidCommunityReport(incoming()) && incoming().id == existing().id && incoming().reporterUid == existing().reporterUid && incoming().createdAt == existing().createdAt && isSuperAdmin();
+      allow delete: if isValidId(reportId) && isSuperAdmin();
+    }
+
+    // Community Moderation Logs (Append-only, Super Admin only)
+    match /moderationLogs/{logId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isSignedIn() && isValidId(logId) && isValidModerationLog(incoming()) && incoming().id == logId && isSuperAdmin();
+      allow update, delete: if false;
+    }
+
+    // Verified Competition Participant Access Lookup (Additive, Super Admin managed)
+    match /participantAccess/{email} {
+      allow get: if isSuperAdmin() || (isSignedIn() && userEmailLower() == email.lower());
+      allow list: if isSuperAdmin();
+      allow create, update: if isSignedIn() && isValidEmailKey(email) && isValidParticipantAccess(incoming()) && incoming().email.lower() == email.lower() && isSuperAdmin();
+      allow delete: if isValidEmailKey(email) && isSuperAdmin();
+    }
+
+    // Admins Collection (Strictly isolated to Super Admin; prevents privilege escalation)
+    match /admins/{adminId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isSignedIn() && isValidId(adminId) && isValidAdmin(incoming()) && incoming().id == adminId && isSuperAdmin();
+      allow update: if isSignedIn() && isValidId(adminId) && isValidAdmin(incoming()) && incoming().id == existing().id && isSuperAdmin() && (
+        existing().role != 'super_admin' ||
+        (incoming().role == 'super_admin' && incoming().isActive == true && incoming().email.lower() == 'mkavuson45@gmail.com')
+      ) && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
+      allow delete: if isValidId(adminId) && isSuperAdmin() && existing().role != 'super_admin';
+    }
+
+    // Email-keyed Admin Access RBAC Lookup (Prevents privilege escalation & self-lockout)
+    match /adminAccess/{email} {
+      allow get: if isSuperAdmin() || (isSignedIn() && userEmailLower() == email.lower());
+      allow list: if isSuperAdmin();
+      allow create, update: if isSignedIn() && isValidEmailKey(email) && isValidAdminAccess(incoming()) && incoming().email.lower() == email.lower() && isSuperAdmin() && (
+        email.lower() != 'mkavuson45@gmail.com' ||
+        (incoming().role == 'super_admin' && incoming().isActive == true)
+      );
+      allow delete: if isValidEmailKey(email) && isSuperAdmin() && email.lower() != 'mkavuson45@gmail.com';
+    }
+
+    // Audit Logs Collection (Append-only; assistants cannot spoof Super Admin identity)
+    match /auditLogs/{logId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming()) && incoming().id == logId && (
+        isSuperAdmin() ||
+        (
+          isActiveAssistant() &&
+          incoming().actorEmail.lower() == userEmailLower() &&
+          incoming().actorRole == 'admin_assistant'
+        )
+      );
+      allow update, delete: if false;
+    }
+  }
+}
