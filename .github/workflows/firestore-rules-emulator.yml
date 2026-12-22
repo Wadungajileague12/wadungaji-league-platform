@@ -1,0 +1,121 @@
+
+name: Firestore Rules Emulator Audit (Isolated)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firestore-rules-emulator-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rules-emulator-test:
+    name: Run EMU-01 to EMU-22 (demo-wadungaji-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      CI: 'true'
+      GOOGLE_APPLICATION_CREDENTIALS: ''
+      FIREBASE_TOKEN: ''
+      GCLOUD_PROJECT: 'demo-wadungaji-audit'
+      GOOGLE_CLOUD_PROJECT: 'demo-wadungaji-audit'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify staged files exist
+        run: |
+          test -f firebase.emulator.json
+          test -f DRAFT_multiseason_firestore.rules
+          test -f scripts/test-firestore-rules-emulator.ts
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fail-closed isolation and integrity check
+        run: |
+          node --input-type=module << 'EOF'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+
+          const EXPECTED_PROJECT = 'demo-wadungaji-audit';
+          const EXPECTED_RULES = 'DRAFT_multiseason_firestore.rules';
+          const EXPECTED_RULES_SHA256 = '18ff38ec6b6c3f394cf5a855422553bb4cba74b3a614f1daf8a227acb9a143c6';
+
+          const fail = (msg) => {
+            console.error('[SAFETY ABORT] ' + msg);
+            process.exit(1);
+          };
+
+          if (process.env.GOOGLE_APPLICATION_CREDENTIALS) fail('Credentials must be empty.');
+          if (process.env.FIREBASE_TOKEN) fail('Firebase token must be empty.');
+          if (process.env.GCLOUD_PROJECT !== EXPECTED_PROJECT) fail('Wrong project.');
+          if (process.env.GOOGLE_CLOUD_PROJECT !== EXPECTED_PROJECT) fail('Wrong cloud project.');
+
+          const rulesBytes = fs.readFileSync(EXPECTED_RULES);
+          const actualSha256 = crypto.createHash('sha256').update(rulesBytes).digest('hex');
+
+          if (actualSha256 !== EXPECTED_RULES_SHA256) {
+            fail('Rules SHA-256 mismatch!');
+          }
+
+          const emuCfg = JSON.parse(fs.readFileSync('firebase.emulator.json', 'utf8'));
+
+          if (emuCfg?.firestore?.rules !== EXPECTED_RULES) fail('Wrong rules file.');
+          if (!['127.0.0.1', 'localhost'].includes(emuCfg?.emulators?.firestore?.host)) fail('Wrong emulator host.');
+          if (emuCfg?.emulators?.singleProjectMode !== true) fail('Single project mode required.');
+
+          const rawScript = fs.readFileSync('scripts/test-firestore-rules-emulator.ts', 'utf8');
+          const stripped = rawScript.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+
+          const projectMatches = [...stripped.matchAll(/const\s+DEMO_PROJECT_ID\s*=\s*['"]([^'"]+)['"]/g)];
+          if (projectMatches.length !== 1 || projectMatches[0][1] !== EXPECTED_PROJECT) fail('Wrong demo project ID.');
+
+          if (!/projectId\s*:\s*DEMO_PROJECT_ID/.test(stripped)) fail('Wrong test project configuration.');
+
+          const rulesMatches = [...stripped.matchAll(/const\s+RULES_RELATIVE_PATH\s*=\s*['"]([^'"]+)['"]/g)];
+          if (rulesMatches.length !== 1 || rulesMatches[0][1] !== EXPECTED_RULES) fail('Wrong rules path.');
+
+          if (/firebase-applet-config\.json/.test(stripped)) fail('Forbidden app config reference.');
+          if (/initializeApp\s*\(/.test(stripped)) fail('Forbidden initializeApp call.');
+          if (/projectId\s*:\s*['"](?!demo-)/.test(stripped)) fail('Non-demo project found.');
+
+          console.log('[SAFETY OK] Isolated demo audit verified.');
+          console.log('SHA-256:', actualSha256);
+          console.log('Host:', emuCfg.emulators.firestore.host);
+          EOF
+
+      - name: Install isolated Firebase testing dependencies
+        run: |
+          npm install --no-save --no-audit --no-fund --no-package-lock \
+            firebase@^13.5.1 \
+            @firebase/rules-unit-testing \
+            tsx
+          npm install -g --no-audit --no-fund firebase-tools
+
+      - name: Cache Firestore Emulator
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/firebase/emulators
+          key: firebase-emulators-${{ runner.os }}-${{ hashFiles('firebase.emulator.json') }}
+
+      - name: Run isolated Firestore Emulator tests
+        run: |
+          firebase emulators:exec \
+            --config firebase.emulator.json \
+            --project demo-wadungaji-audit \
+            --only firestore \
+            "./node_modules/.bin/tsx scripts/test-firestore-rules-emulator.ts"
